@@ -780,13 +780,13 @@ def validated_gases(values, context="DGA"):
 # Each INSIGHT assessment explicitly selects one of two independently configured
 # Health Index calculation paths. The names and versions are stored with results.
 ASSESSMENT_MODES = ("Capstone", "Skripsi")
-CALCULATION_VERSION_DUAL = "INSIGHT-scientific-v7.2-HI9-MIN4-O2N2-IEEE2019-DP1"
+CALCULATION_VERSION_DUAL = "INSIGHT-scientific-v7.2-HI9-MIN2-O2N2-IEEE2019-DP1"
 
 # Health Index selalu memakai hingga 9 parameter:
 # BDV, kadar air, DGA (7 gas), IFT, keasaman, warna, furan, power factor, load/loss.
-# Data dengan 3 parameter atau kurang dianggap kosong (tidak dihitung).
+# Minimal 2 parameter (BDV dan kadar air) agar HI dapat dihitung.
 TOTAL_HI_PARAMETERS = 9
-MIN_HI_PARAMETERS = 4
+MIN_HI_PARAMETERS = 2
 
 
 def dga_status_display(record, empty="—"):
@@ -3088,7 +3088,7 @@ def calculate_transformer(data, enforce_min_parameters=True, require_o2_n2=True)
     # A strict separation: optional Capstone variables do not enter thesis scores.
     if analysis_mode == "Skripsi":
         use_ift = use_acidity = use_color = use_furan = use_pf = use_loss = False
-    # Aturan kelengkapan: minimal 4 dari 9 parameter. Tiga parameter atau kurang dianggap kosong.
+    # Aturan kelengkapan: minimal 2 dari 9 parameter (BDV dan kadar air).
     filled_parameters = [name for name, flag in (
         ("BDV", True), ("Water Content", True), ("DGA (7 gas)", use_dga), ("IFT", use_ift),
         ("Acidity", use_acidity), ("Color", use_color), ("Furan", use_furan),
@@ -3096,7 +3096,7 @@ def calculate_transformer(data, enforce_min_parameters=True, require_o2_n2=True)
     if analysis_mode == "Capstone" and enforce_min_parameters and len(filled_parameters) < MIN_HI_PARAMETERS:
         raise ValueError(
             f"Hanya {len(filled_parameters)} dari {TOTAL_HI_PARAMETERS} parameter yang terisi "
-            f"({', '.join(filled_parameters)}). Data dengan 3 parameter atau kurang dianggap kosong; "
+            f"({', '.join(filled_parameters)}). Data dengan kurang dari 2 parameter dianggap kosong; "
             f"lengkapi minimal {MIN_HI_PARAMETERS} parameter agar Health Index dapat dihitung.")
     ift = to_number(data.get("IFT", 0))
     acidity = to_number(data.get("Acidity", 0))
@@ -4041,7 +4041,7 @@ def rebuild_result_from_history_record(record):
             "Loss HIF": "Use Loss",
         }.get(key, f"Use {key}")
         data[flag_key] = is_numeric_available(data.get(key, ""))
-    # Arsip lama tetap dapat dibuka: aturan minimal 4 parameter dan wajib O2/N2 hanya untuk analisis baru.
+    # Arsip lama tetap dapat dibuka: aturan minimal 2 parameter dan wajib O2/N2 hanya untuk analisis baru.
     legacy_default_status = (is_numeric_available(record.get("DGA Status 2019", ""))
                              and not is_numeric_available(record.get("O2/N2 Ratio", "")))
     return calculate_transformer(data, enforce_min_parameters=False,
@@ -5282,7 +5282,7 @@ def general_apply_mapping(original, mapping):
 def general_row_assessment(row, analysis_mode="Capstone"):
     """Preview readiness only; no scores, assumed gases or false normal labels.
 
-    HI selalu hingga 9 parameter. Baris dengan 3 parameter atau kurang dianggap kosong.
+    HI selalu hingga 9 parameter. Baris dengan kurang dari 2 parameter dianggap kosong.
     """
     bdv, wc = row.get("BDV", ""), row.get("Water Content", "")
     excel_row = int(row.get("_insight_excel_row", 0))
@@ -9410,7 +9410,7 @@ if st.session_state.page == "Input/Upload Data":
     # Health Index selalu dihitung dari hingga 9 parameter (tidak ada lagi pilihan 3 kelompok).
     assessment_mode = "Capstone"
     st.caption("HI dihitung dari hingga **9 parameter**: BDV, kadar air, DGA (7 gas), IFT, keasaman, "
-               "warna, furan, power factor, dan riwayat beban/rugi. Data dengan **3 parameter atau kurang "
+               "warna, furan, power factor, dan riwayat beban/rugi. Data dengan **kurang dari 2 parameter "
                f"dianggap kosong**; isi minimal {MIN_HI_PARAMETERS} parameter. "
                "DGA Status IEEE 2019 memerlukan rasio O2/N2.")
     # Baca nilai input lama saat pengguna membuka aplikasi versi terbaru.
@@ -9650,7 +9650,7 @@ if st.session_state.page == "Input/Upload Data" and input_mode == "Input Manual"
     if manual_param_count < MIN_HI_PARAMETERS:
         st.warning(f"Parameter terisi: {manual_param_count}/{TOTAL_HI_PARAMETERS}"
                    + (f" ({', '.join(manual_param_names)})" if manual_param_names else "")
-                   + f". Data dengan 3 parameter atau kurang dianggap kosong; lengkapi minimal "
+                   + f". Data dengan kurang dari 2 parameter dianggap kosong; lengkapi minimal "
                      f"{MIN_HI_PARAMETERS} parameter untuk menjalankan analisis.")
     else:
         st.caption(f"Parameter terisi: {manual_param_count}/{TOTAL_HI_PARAMETERS} ({', '.join(manual_param_names)}).")
@@ -9791,7 +9791,7 @@ if st.session_state.page == "Input/Upload Data" and input_mode == "Upload Excel 
     with guide_col:
         st.info("**Data utama HI:** BDV (kV) dan Water Content (ppm). "
                 "**DGA Status dan DGAF:** 7 gas lengkap; DGA Status juga memerlukan **rasio O2/N2**. "
-                "**Minimal 4 dari 9 parameter** per baris; 3 parameter atau kurang dianggap kosong. "
+                "**Minimal 2 dari 9 parameter** (BDV dan Water Content) per baris. "
                 "**Duval:** DP1 jika 5 gas tersedia, atau DT1 jika 3 gas tersedia. "
                 "Kolom tambahan boleh diabaikan; sel kosong tidak dianggap nol.")
     with template_col:
@@ -9918,7 +9918,7 @@ if st.session_state.page == "Input/Upload Data" and input_mode == "Upload Excel 
                    "Baris yang tidak valid tetap terlihat untuk diperbaiki di file asal.")
         empty_rows = int(checks["Keterangan"].astype(str).str.startswith("Dianggap kosong").sum())
         if empty_rows:
-            st.warning(f"{empty_rows} baris hanya memiliki 3 parameter atau kurang dan dianggap kosong, "
+            st.warning(f"{empty_rows} baris hanya memiliki kurang dari 2 parameter dan dianggap kosong, "
                        f"sehingga tidak dianalisis (minimal {MIN_HI_PARAMETERS} dari {TOTAL_HI_PARAMETERS} parameter). "
                        "Jika file asal memuat parameter lain, cocokkan nama kolomnya di atas.")
         need_o2_rows = int((checks["DGA Status"] == "Perlu O2/N2").sum())
