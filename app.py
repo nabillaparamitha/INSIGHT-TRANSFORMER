@@ -69,6 +69,33 @@ def app_now_text():
 def utc_now():
     return datetime.now(timezone.utc)
 
+_BULAN_ID = {
+    "januari": "01", "februari": "02", "maret": "03", "april": "04", "mei": "05",
+    "juni": "06", "juli": "07", "agustus": "08", "september": "09",
+    "oktober": "10", "november": "11", "desember": "12",
+}
+
+def parse_test_date(value):
+    """Parse a laboratory test date; return None when the date is missing.
+
+    Accepts real datetimes, ISO text (YYYY-MM-DD), day-first text (12/02/24) and
+    Indonesian month names (03-Juli-2023). Placeholders such as '~' mean 'no date'.
+    Raises ValueError/TypeError for text that is not recognisable as a date.
+    """
+    if isinstance(value, (datetime, pd.Timestamp)):
+        return pd.Timestamp(value)
+    text = str(value).strip()
+    if text.casefold() in ("", "~", "-", "nan", "nat", "none", "n/a", "na"):
+        return None
+    if re.match(r"^\d{4}-\d{1,2}-\d{1,2}", text):
+        return pd.to_datetime(text)
+    low = text.casefold()
+    for nama, nomor in _BULAN_ID.items():
+        if nama in low:
+            low = low.replace(nama, nomor)
+            break
+    return pd.to_datetime(low, dayfirst=True)
+
 # Penyimpanan akun dan riwayat menggunakan SQLite.
 # Always resolve the SQLite database against the application directory.
 # A persistent database service is recommended when hosting on ephemeral cloud instances.
@@ -3122,12 +3149,12 @@ def calculate_transformer(data, enforce_min_parameters=True, require_o2_n2=True)
     score_c2h2 = None
     if use_dga:
         score_h2 = gas_score(h2, [100, 200, 300, 500, 700])
-        score_ch4 = gas_score(ch4, [50, 100, 150, 400, 600])
+        score_ch4 = gas_score(ch4, [75, 125, 200, 400, 600])
         score_co = gas_score(co, [350, 700, 900, 1100, 1400])
         score_co2 = gas_score(co2, [2500, 3000, 4000, 5000, 7000])
-        score_c2h4 = gas_score(c2h4, [50, 80, 100, 200, 300])
-        score_c2h6 = gas_score(c2h6, [65, 80, 100, 150, 200])
-        score_c2h2 = gas_score(c2h2, [3, 7, 35, 80, 100])
+        score_c2h4 = gas_score(c2h4, [50, 80, 100, 150, 200])
+        score_c2h6 = gas_score(c2h6, [65, 80, 100, 120, 150])
+        score_c2h2 = gas_score(c2h2, [3, 7, 35, 50, 80])
         dgaf = (
             score_h2 * 2
             + score_ch4 * 3
@@ -5327,9 +5354,10 @@ def general_input_from_row(row, username="", analysis_mode="Capstone"):
     def val(field, default=""):
         v = row.get(field, default)
         return v if is_available(v) else default
-    test_date=val("Date", app_now().strftime("%Y-%m-%d"))
-    try: test_date=pd.to_datetime(test_date).strftime("%Y-%m-%d %H:%M:%S")
-    except (ValueError,TypeError): test_date=app_now_text()
+    # Tanggal uji tidak boleh diganti tanggal hari input: kosong/'~'/tidak terbaca -> dikosongkan.
+    try: parsed_date=parse_test_date(val("Date", ""))
+    except (ValueError,TypeError): parsed_date=None
+    test_date=parsed_date.strftime("%Y-%m-%d %H:%M:%S") if parsed_date is not None else ""
     gas={name:val(name) for name in GENERAL_GAS_FIELDS}
     dga_ready=valid_gas_values(list(gas.values()))
     optional={name:val(name) for name in GENERAL_OPTIONAL_HI_FIELDS}
