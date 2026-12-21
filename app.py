@@ -1975,7 +1975,7 @@ def compose_overall_condition(hi_percent, hi_condition, dga_status=None,
     """
     hi_label = str(hi_condition or "Not Available").strip()
     try:
-        hi_value = f"{float(hi_percent):.1f}%"
+        hi_value = f"{float(hi_percent):.2f}%"
     except (TypeError, ValueError):
         hi_value = "not available"
 
@@ -2518,6 +2518,53 @@ def capstone_excel_row_label(df, position):
 
 
 
+ZONE_TEXT = {
+    "PD":"pelepasan sebagian", "D1":"pelepasan listrik berenergi rendah",
+    "D2":"pelepasan listrik berenergi tinggi", "T1":"gangguan termal di bawah 300 °C",
+    "T2":"gangguan termal 300–700 °C", "T3":"gangguan termal di atas 700 °C",
+    "S":"pembentukan gas akibat stray gassing", "DT":"gangguan campuran termal dan listrik",
+}
+SCOPE_NOTE = "Cakupan skripsi meliputi BDV, WC dan tujuh gas DGA. Enam masukan Capstone lainnya tidak dinilai. Status DGA memakai satu sampel."
+CONDITION_TEXT = {
+    "baik": (
+        "HI menunjukkan kesehatan relatif baik dan konsentrasi gas berada di bawah ambang skrining pertama.",
+        "HI menunjukkan kesehatan relatif baik. Konsentrasi gas tetap memerlukan penelusuran penyebab dan pemantauan lebih lanjut.",
+        "HI menunjukkan kesehatan relatif baik. Status DGA 3 tetap memerlukan pemeriksaan lebih intensif.",
+    ),
+    "sedang": (
+        "HI berada pada kategori Sedang. Evaluasi faktor pembatas HI tetap diperlukan meskipun Status DGA 1.",
+        "HI berada pada kategori Sedang dan konsentrasi gas memerlukan perhatian lebih lanjut.",
+        "HI berada pada kategori Sedang dan konsentrasi gas memerlukan pemeriksaan lebih intensif.",
+    ),
+    "buruk": (
+        "HI menunjukkan kondisi yang memerlukan perhatian meskipun konsentrasi gas berada di bawah ambang skrining pertama.",
+        "HI rendah dan konsentrasi gas memerlukan perhatian lebih lanjut.",
+        "HI rendah dan konsentrasi gas memerlukan pemeriksaan lebih intensif.",
+    ),
+}
+
+
+def interpretasi_kondisi(record):
+    """Tabel 3.2 dan 3.3. Baca hasil tersimpan tanpa normalisasi ulang."""
+    category = record.get("Kategori HI")
+    group = {"Sangat Baik":"baik", "Baik":"baik", "Sedang":"sedang",
+             "Buruk":"buruk", "Sangat Buruk":"buruk"}.get(category)
+    status = record.get("DGA Status 2019")
+    if (group is None or status not in (1,2,3)
+            or "parsial" in str(record.get("HI Input Coverage","")).lower()):
+        return "Evaluasi terbatas. Periksa kelengkapan HI dan Status DGA sebelum menyimpulkan kondisi."
+    base = CONDITION_TEXT[group][int(status)-1]
+    method, zone = record.get("Duval Method"), record.get("Duval Diagnosis Zone")
+    if method not in ("DP1","DT1") or zone not in ZONE_TEXT:
+        note = "Data belum cukup untuk menentukan jenis gangguan dengan Duval."
+    elif status == 1:
+        note = f"Posisi {method} di zona {zone} hanya menunjukkan proporsi gas. Semua gas di bawah P90."
+    else:
+        note = f"{method} zona {zone} memberi indikasi {ZONE_TEXT[zone]}. Perlu konfirmasi teknis."
+    return base + " " + note
+
+
+
 def ringkasan_capstone_3_baris(record):
     """Human-readable result -> reason -> next step; does not create a new score.
 
@@ -2528,7 +2575,7 @@ def ringkasan_capstone_3_baris(record):
     category = str(record.get("Calculated Condition") or "Tidak tersedia").strip()
     hi_raw = record.get("HI (%)")
     try:
-        hi_text = f"{float(hi_raw):.1f}%"
+        hi_text = f"{float(hi_raw):.2f}%"
     except (TypeError, ValueError):
         hi_text = "tidak tersedia"
     dga_raw = record.get("DGA Status 2019")
@@ -2573,11 +2620,22 @@ def ringkasan_capstone_3_baris(record):
         "T3":"indikasi gangguan termal suhu tinggi",
         "S":"indikasi stray gassing pada minyak",
     }
-    if zone_available:
+    if (zone_available and record.get("Analysis Mode") == "Skripsi"
+            and dga in (2, 3) and method == "DT1"):
+        reasons.append(f"Pemetaan DT1 menghasilkan zona {zone}. Bandingkan konsentrasi absolut dengan batas deteksi laboratorium sebelum menyimpulkan indikasi.")
+    elif zone_available and dga == 1 and record.get("Analysis Mode") == "Skripsi":
+        reasons.append("Zona Duval hanya menunjukkan letak geometris. Semua gas di bawah P90. Hindari penetapan jenis gangguan dari sampel ini.")
+    elif zone_available:
         reasons.append(f"Pola gas {method} zona {zone} mengarah pada {zone_reasons.get(zone, 'indikasi yang perlu ditelaah')}.")
     else:
         reasons.append("Diagnosis Duval belum tersedia karena persyaratan datanya tidak terpenuhi.")
 
+    if record.get("Analysis Mode") == "Skripsi":
+        mapped_cat = {"Very Good":"Sangat Baik","Good":"Baik","Fair":"Sedang","Poor":"Buruk","Very Poor":"Sangat Buruk"}.get(category)
+        reasons = [interpretasi_kondisi({**record,"Kategori HI":mapped_cat,"DGA Status 2019":dga})]
+        if not zone_available:
+            hasil += " | Duval tidak tersedia"
+        reasons.append(SCOPE_NOTE)
     if partial:
         reasons.append(f"HI baru memakai {coverage}; kesimpulan kesehatan masih terbatas.")
 
@@ -2793,6 +2851,10 @@ def make_capstone_review_pdf(records, sections=None):
                       "Water Content", "IFT", "Acidity", "Color", "Furan",
                       "Power Factor", "Loss HIF", "O2/N2 Ratio", "H2", "CH4", "C2H6",
                       "C2H4", "C2H2", "CO", "CO2"]
+            if r.get("Analysis Mode") == "Skripsi":
+                fields = [k for k in fields if k not in GENERAL_OPTIONAL_HI_FIELDS]
+                if is_available(r.get("Excel Source Row")):
+                    fields.insert(0, "Excel Source Row")
             story.append(table([(k, r.get(k)) for k in fields]))
         if "Health Index" in selected:
             section_n += 1
@@ -2826,7 +2888,10 @@ def make_capstone_review_pdf(records, sections=None):
             story.append(Paragraph(f"{section_n}. Diagnosis Duval Terpilih", section_style))
             story.append(table([
                 ("Metode dan zona", f"{clean(r.get('Duval Method'))} | {clean(r.get('Duval Diagnosis Zone'))}"),
-                ("Indikasi", r.get("Duval Diagnosis Type")),
+                ("Indikasi", ("Pemetaan geometris saja. Seluruh gas di bawah P90."
+                              if r.get("Analysis Mode") == "Skripsi" and dga_status_display(r) == "1"
+                              and r.get("Duval Method") in ("DT1", "DP1")
+                              else r.get("Duval Diagnosis Type"))),
             ]))
             picture, picture_note = gambar_duval_tersimpan(r)
             if picture is not None:
@@ -3018,12 +3083,12 @@ def get_record_modules(record):
 
 
 def module_availability(h2,ch4,co,co2,c2h4,c2h6,c2h2):
-    """Per-method completeness + nonnegative input. DP1 preferred over DT1."""
-    dp1 = calculate_duval_pentagon_result(h2 or 0,ch4 or 0,c2h6 or 0,c2h4 or 0,c2h2 or 0,
-            valid_gas_values([h2,ch4,c2h6,c2h4,c2h2])).get("available",False)
-    dt1 = valid_gas_values([ch4,c2h4,c2h2]) and sum(map(to_number,[ch4,c2h4,c2h2]))>0
-    return {"hi":True,"dga":valid_gas_values([h2,ch4,co,co2,c2h4,c2h6,c2h2]),
-            "dp1":dp1,"dt1":dt1 and not dp1}
+    """Pratinjau mengikuti uji geometri yang dipakai saat menghitung hasil."""
+    entry = dict(zip(("H2","CH4","CO","CO2","C2H4","C2H6","C2H2"),
+                     (h2,ch4,co,co2,c2h4,c2h6,c2h2)))
+    info = _live_duval_eligibility(entry)
+    return {"hi": True, "dga": info["dga_ready"],
+            "dp1": info["method"]=="DP1", "dt1": info["method"]=="DT1"}
 
 
 def render_module_selector(availability, key_prefix):
@@ -3056,11 +3121,15 @@ def render_module_selector(availability, key_prefix):
 
 def calculate_transformer(data, enforce_min_parameters=True, require_o2_n2=True):
     analysis_mode = normalize_assessment_mode(data.get("Analysis Mode", "Capstone"))
+    if analysis_mode == "Skripsi":
+        require_o2_n2 = False  # Subbab 2.1.5: gunakan acuan >0,2 jika rasio hilang.
     # Both supported scopes use their independent HI engines below.
     # Three-group assessments require seven measured DGA gases; missing is not 0 ppm.
     transformer_no = data.get("Transformer No", "-")
     capacity = data.get("Capacity", "-")
     voltage_class = normalize_voltage_class(data.get("Voltage Class", "≤ 69 kV"))
+    if analysis_mode == "Skripsi" and voltage_class != "≤ 69 kV":
+        raise ValueError("Mode Skripsi terbatas pada transformator dengan tegangan operasi di bawah 69 kV.")
     if not is_numeric_available(data.get("BDV")) or not is_numeric_available(data.get("Water Content")):
         raise ValueError("BDV dan Water Content wajib numerik untuk perhitungan HI pada versi ini.")
     bdv = to_number(data.get("BDV"))
@@ -3149,12 +3218,12 @@ def calculate_transformer(data, enforce_min_parameters=True, require_o2_n2=True)
     score_c2h2 = None
     if use_dga:
         score_h2 = gas_score(h2, [100, 200, 300, 500, 700])
-        score_ch4 = gas_score(ch4, [75, 125, 200, 400, 600])
+        score_ch4 = gas_score(ch4, [75, 125, 200, 400, 600] if analysis_mode == "Skripsi" else [50, 100, 150, 400, 600])
         score_co = gas_score(co, [350, 700, 900, 1100, 1400])
         score_co2 = gas_score(co2, [2500, 3000, 4000, 5000, 7000])
-        score_c2h4 = gas_score(c2h4, [50, 80, 100, 150, 200])
-        score_c2h6 = gas_score(c2h6, [65, 80, 100, 120, 150])
-        score_c2h2 = gas_score(c2h2, [3, 7, 35, 50, 80])
+        score_c2h4 = gas_score(c2h4, [50, 80, 100, 150, 200] if analysis_mode == "Skripsi" else [50, 80, 100, 200, 300])
+        score_c2h6 = gas_score(c2h6, [65, 80, 100, 120, 150] if analysis_mode == "Skripsi" else [65, 80, 100, 150, 200])
+        score_c2h2 = gas_score(c2h2, [3, 7, 35, 50, 80] if analysis_mode == "Skripsi" else [3, 7, 35, 80, 100])
         dgaf = (
             score_h2 * 2
             + score_ch4 * 3
@@ -3310,6 +3379,34 @@ def calculate_transformer(data, enforce_min_parameters=True, require_o2_n2=True)
         calculated_condition, ieee_condition, hi_complete,
         selected_zone, duval_method,
     )
+    if analysis_mode == "Skripsi":
+        zone_available = duval_method in ("DT1","DP1") and selected_zone in ZONE_TEXT
+        action = {1:"Lanjutkan DGA rutin sesuai kebijakan pemilik aset.",
+                  2:"Telusuri penyebab konsentrasi gas dan tingkatkan pemantauan DGA.",
+                  3:"Prioritaskan pemeriksaan tambahan dan pemantauan DGA lebih intensif."}[ieee_condition]
+        steps = [action]
+        oil = " dan ".join(k for k,v in (("BDV", score_bdv), ("kadar air",score_wc)) if v>1)
+        if oil:
+            steps.append(f"Tinjau hasil uji {oil} serta kebutuhan pemeriksaan minyak.")
+        if calculated_condition in ("Poor","Very Poor") and ieee_condition!=3:
+            steps.insert(0,"Prioritaskan evaluasi faktor yang menurunkan indeks kesehatan.")
+        if zone_available and ieee_condition!=1:
+            steps.append("Verifikasi kadar gas terhadap batas deteksi sebelum menelaah indikasi " + ZONE_TEXT[selected_zone] + ".")
+        elif zone_available:
+            steps.append("Batasi penggunaan zona Duval pada pemetaan geometris.")
+        elif ieee_condition>1:
+            steps.append("Tinjau kebutuhan uji tambahan karena zona Duval tidak tersedia.")
+        if c2h6>=1000:
+            steps.insert(0, "Segera minta telaah ahli atas kadar C2H6. Nilai 1000 ppm adalah contoh pada IEEE C57.104-2019 bagian 6.1.2.4.")
+        overall_action = recommendation = action_required = " ".join(steps)
+        hi_labels = {"Very Good":"Sangat Baik","Good":"Baik","Fair":"Sedang","Poor":"Buruk","Very Poor":"Sangat Buruk"}
+        overall_explanation = interpretasi_kondisi({"Kategori HI":hi_labels[calculated_condition],
+            "DGA Status 2019":ieee_condition,"Duval Method":duval_method,"Duval Diagnosis Zone":selected_zone}) + " " + SCOPE_NOTE
+        if o2_n2_value is None:
+            overall_explanation += " Rasio O2/N2 kosong. Acuan >0,2 digunakan."
+        flags = ieee_details["high_gases"] if ieee_condition == 3 else ieee_details["elevated_gases"]
+        indication = (("P95" if ieee_condition == 3 else "P90") + " tercapai oleh " + ", ".join(flags)
+                      if flags else "Seluruh gas di bawah P90")
     if not hi_complete:
         overall_status += f"; HI parsial ({hi_result['coverage']})"
     if not hi_complete:
@@ -3320,7 +3417,7 @@ def calculate_transformer(data, enforce_min_parameters=True, require_o2_n2=True)
         )
     if use_dga and ieee_condition is None:
         overall_explanation += " DGA Status IEEE C57.104-2019 belum ditentukan karena rasio O2/N2 belum diisi."
-        recommendation = ("Isi rasio O2/N2 dari hasil uji DGA agar DGA Status IEEE 2019 dapat ditentukan. "
+        recommendation = ("Isi rasio O2/N2 untuk skrining dalam aplikasi. "
                           + recommendation)
     # This is a disclosed action rule; the categorical HI and DGA/DP1/DT1
     # diagnostic outputs remain separately visible, with no composite score.
@@ -3347,6 +3444,8 @@ def calculate_transformer(data, enforce_min_parameters=True, require_o2_n2=True)
         score_wc,
         use_dga,
     )
+    if analysis_mode == "Skripsi":
+        explanation = overall_explanation
     record = {
         "Username": data.get("Username", ""),
         "Calculation Version": CALCULATION_VERSION_DUAL,
@@ -3397,7 +3496,7 @@ def calculate_transformer(data, enforce_min_parameters=True, require_o2_n2=True)
         "DGA Indication": indication,
         "IEEE TDCG Condition": ieee_condition if ieee_condition is not None else "",  # legacy column, 2019 status only in V5
         "DGA Status 2019": ieee_condition if ieee_condition is not None else "",
-        "DGA Screening Note": (ieee_details["norm_basis"] + "; skrining sementara (tanpa data tren/konfirmasi)"
+        "DGA Screening Note": (ieee_details["norm_basis"] + "; skrining sementara (tanpa data tren/konfirmasi)" + ("; rasio kosong, acuan >0,2" if analysis_mode=="Skripsi" and not is_numeric_available(raw_o2_n2) else "")
                                 if ieee_condition is not None else
                                 ("DGA Status IEEE C57.104-2019 belum ditentukan: rasio O2/N2 wajib diisi."
                                  if use_dga else "DGA tidak tersedia")),
@@ -3432,6 +3531,18 @@ def calculate_transformer(data, enforce_min_parameters=True, require_o2_n2=True)
         "Confidence Level": confidence_level,
         "Recommendation": recommendation,
     }
+    if analysis_mode == "Skripsi":
+        record["Calculation Version"] = "INSIGHT-scientific-v7.6-Skripsi-BDV-WC-DGA"
+        if ieee_condition == 1 and selected_zone:
+            record["Duval Diagnosis Type"] = "Pemetaan geometris saja. Seluruh gas di bawah P90."
+            record["Overall Condition Status"] = "Dua indikator dan satu pemetaan geometris"
+            if duval_method == "DT1":
+                record["Duval Fault Type"] = record["Duval Diagnosis Type"]
+            else:
+                record["Pentagon Fault Type"] = record["Duval Diagnosis Type"]
+        record.update({"Skor BDV": score_bdv, "Skor WC": score_wc, "HIF DGAF": hif_dga,
+                       "HIF OQF": hif_oil, "Jumlah tertimbang gas": round(dgaf*18),
+                       "Jumlah tertimbang minyak": int(oil_score_total)})
     detail_df = pd.DataFrame(
         {
             "Parameter": [
@@ -5248,18 +5359,20 @@ def general_read_upload(upload, sheet_name=None):
     return result, int(header_idx) + 1
 
 
-def general_mapping_audit(original, standardized, mapping):
+def general_mapping_audit(original, standardized, mapping, analysis_mode="Capstone"):
     """Audit what the uploaded file REALLY supplied, before any computation.
 
     No missing cell is converted into a normal score or a zero-gas reading.
     The user can fix unmatched headers before saving assessments.
     """
-    relevant = ("Transformer No", "BDV", "Water Content") + GENERAL_GAS_FIELDS + GENERAL_OPTIONAL_HI_FIELDS
+    relevant = ("Transformer No", "Date", "BDV", "Water Content") + GENERAL_GAS_FIELDS + ("O2/N2 Ratio",)
+    if analysis_mode != "Skripsi":
+        relevant += GENERAL_OPTIONAL_HI_FIELDS
     entries = []
     for field in relevant:
         source = mapping.get(field)
         valid = (sum(is_numeric_available(v) for v in standardized[field])
-                 if field in standardized.columns and field != "Transformer No" else
+                 if field in standardized.columns and field not in ("Transformer No","Date") else
                  sum(is_available(v) for v in standardized[field])
                  if field in standardized.columns else 0)
         entries.append({"Parameter INSIGHT": field,
@@ -5271,6 +5384,23 @@ def general_mapping_audit(original, standardized, mapping):
     mapped_hi = [f for f in ("BDV", "Water Content") + GENERAL_GAS_FIELDS + GENERAL_OPTIONAL_HI_FIELDS
                  if mapping.get(f) is not None]
     return pd.DataFrame(entries), unmatched, mapped_hi
+
+
+def rekap_skripsi(batch):
+    """Export one row per measurement. Never join or deduplicate by serial."""
+    cols = ["Excel Source Row","Transformer No","Time","BDV","Water Content",*GENERAL_GAS_FIELDS,
+            "O2/N2 Ratio","Skor BDV","Skor WC","Jumlah tertimbang minyak","OilQF",
+            "Jumlah tertimbang gas","DGAF","HIF DGAF","HIF OQF","HI (%)","Calculated Condition",
+            "DGA Status 2019","DGA Indication","Duval Method","Duval Diagnosis Zone","Overall Follow-up"]
+    frame = batch.reindex(columns=cols).copy()
+    frame["Transformer No"] = frame["Transformer No"].map(
+        lambda v: "'" + str(v) if str(v).lstrip().startswith(("=", "+", "-", "@")) else v)
+    frame.rename(columns={"Excel Source Row":"Baris impor","Transformer No":"Nomor seri","Time":"Tanggal uji",
+                          "Calculated Condition":"Kategori HI","DGA Indication":"Dasar skrining",
+                          "Overall Follow-up":"Usulan tindak lanjut","Water Content":"WC (ppm)","BDV":"BDV (kV)"}, inplace=True)
+    frame["Kategori HI"] = frame["Kategori HI"].replace({"Very Good":"Sangat Baik", "Good":"Baik",
+                "Fair":"Sedang", "Poor":"Buruk", "Very Poor":"Sangat Buruk"})
+    return frame.to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig")
 
 
 def general_batch_review_display(result_df):
@@ -5307,45 +5437,47 @@ def general_apply_mapping(original, mapping):
 
 
 def general_row_assessment(row, analysis_mode="Capstone"):
-    """Preview readiness only; no scores, assumed gases or false normal labels.
-
-    HI selalu hingga 9 parameter. Baris dengan kurang dari 2 parameter dianggap kosong.
-    """
+    """Pilih baris siap menurut cakupan HI yang sedang digunakan."""
+    thesis = normalize_assessment_mode(analysis_mode) == "Skripsi"
     bdv, wc = row.get("BDV", ""), row.get("Water Content", "")
     excel_row = int(row.get("_insight_excel_row", 0))
     identifier = row.get("Transformer No", "")
     identifier = str(identifier).strip() if is_available(identifier) else f"Baris {excel_row}"
     hi_ok = is_numeric_available(bdv) and is_numeric_available(wc) and to_number(bdv)>0 and to_number(wc)>=0
-    names = GENERAL_GAS_FIELDS + GENERAL_OPTIONAL_HI_FIELDS + ("O2/N2 Ratio",)
+    names = GENERAL_GAS_FIELDS + (() if thesis else GENERAL_OPTIONAL_HI_FIELDS) + ("O2/N2 Ratio",)
     issues = [name for name in names if is_available(row.get(name, "")) and
               (not is_numeric_available(row[name]) or to_number(row[name])<0)]
     if is_available(row.get("Voltage Class", "")):
         try:
-            normalize_voltage_class(row["Voltage Class"])
+            vc = normalize_voltage_class(row["Voltage Class"])
+            if thesis and vc != "≤ 69 kV":
+                issues.append("Tegangan di luar cakupan skripsi")
         except ValueError:
             issues.append("Kelas tegangan tidak dikenali")
-    if is_available(row.get("Loss HIF", "")) and is_numeric_available(row.get("Loss HIF")):
+    if not thesis and is_available(row.get("Loss HIF", "")) and is_numeric_available(row.get("Loss HIF")):
         if to_number(row["Loss HIF"]) not in (0,1,2,3,4):
             issues.append("Loss HIF (harus 0–4)")
     gas = {name: row.get(name, "") for name in GENERAL_GAS_FIELDS}
-    valid = lambda keys: all(is_numeric_available(gas[k]) and to_number(gas[k])>=0 for k in keys)
-    dp_keys=("H2","CH4","C2H6","C2H4","C2H2")
-    dt_keys=("CH4","C2H4","C2H2")
-    dp = valid(dp_keys) and sum(to_number(gas[k]) for k in dp_keys)>0
-    dt = valid(dt_keys) and sum(to_number(gas[k]) for k in dt_keys)>0
-    dga = valid(GENERAL_GAS_FIELDS)
+    info = _live_duval_eligibility(gas)
+    dga = info["dga_ready"]
+    method = info["method"]
     o2_ok = is_numeric_available(row.get("O2/N2 Ratio", "")) and to_number(row.get("O2/N2 Ratio", ""))>=0
-    coverage = 2 + int(dga) + sum(int(is_numeric_available(row.get(k, ""))) for k in GENERAL_OPTIONAL_HI_FIELDS)
-    enough = coverage >= MIN_HI_PARAMETERS
+    coverage = int(is_positive_number(bdv)) + int(is_numeric_available(wc) and to_number(wc)>=0) + int(dga)
+    if not thesis:
+        coverage += sum(int(is_numeric_available(row.get(k, ""))) for k in GENERAL_OPTIONAL_HI_FIELDS)
+    enough = dga if thesis else coverage >= MIN_HI_PARAMETERS
+    missing = [k for k in GENERAL_GAS_FIELDS if not valid_gas_values([gas[k]])]
     ready = hi_ok and not issues and enough
     reason = ("Siap" if ready else
               "BDV/WC belum valid" if not hi_ok else
               "Nilai tidak valid: " + ", ".join(issues) if issues else
+              "Lengkapi DGA 7 gas. Periksa " + ", ".join(missing) if thesis else
               f"Dianggap kosong: hanya {coverage}/{TOTAL_HI_PARAMETERS} parameter terisi (minimal {MIN_HI_PARAMETERS})")
     return {"Pilih":bool(ready), "Baris":excel_row, "Transformator":identifier,
-            "HI":f"{coverage}/{TOTAL_HI_PARAMETERS}" if hi_ok else "—",
-            "DGA Status":("Perlu O2/N2" if dga and not o2_ok else "Tersedia" if dga else "Belum lengkap"),
-            "Duval":"DP1" if dp else "DT1" if dt else "Belum tersedia",
+            "Tanggal":str(row.get("Date", "")) if is_available(row.get("Date")) else "—",
+            "HI":f"{coverage}/3" if thesis else (f"{coverage}/{TOTAL_HI_PARAMETERS}" if hi_ok else "—"),
+            "DGA Status":("Acuan >0,2 (rasio kosong)" if dga and not o2_ok and thesis else "Perlu O2/N2" if dga and not o2_ok else "Tersedia" if dga else "Belum lengkap"),
+            "Duval":method if method in ("DP1","DT1") else "Belum tersedia",
             "Keterangan": reason}
 
 
@@ -5374,14 +5506,12 @@ def general_input_from_row(row, username="", analysis_mode="Capstone"):
           "Use PF":is_available(optional["Power Factor"]), "Power Factor":optional["Power Factor"],
           "Use Loss":is_available(optional["Loss HIF"]), "Loss HIF":optional["Loss HIF"] if is_available(optional["Loss HIF"]) else 4,
           "Analysis Modules":["hi"] + (["dga"] if dga_ready else [])}
-    dp_fields=("H2","CH4","C2H6","C2H4","C2H2")
-    if valid_gas_values([gas[k] for k in dp_fields]) and sum(to_number(gas[k]) for k in dp_fields)>0:
-        data["Analysis Modules"].append("dp1")
-    elif valid_gas_values([gas[k] for k in ("CH4","C2H4","C2H2")]) and sum(to_number(gas[k]) for k in ("CH4","C2H4","C2H2"))>0:
-        data["Analysis Modules"].append("dt1")
+    method = _live_duval_eligibility(gas)["method"]
+    if method in ("DP1","DT1"):
+        data["Analysis Modules"].append(method.lower())
     return data
 
-def make_template_excel():
+def make_template_excel(analysis_mode="Capstone"):
     output = BytesIO()
     template_columns = [
         "Date",
@@ -5469,6 +5599,13 @@ def make_template_excel():
             ],
         }
     )
+    if analysis_mode == "Skripsi":
+        keep = [c for c in template_columns if c not in (*GENERAL_OPTIONAL_HI_FIELDS, "Source Label")]
+        example_rows = example_rows[keep]
+        example_rows.loc[0,"Transformer No"] = "CONTOH"
+        instructions_df = instructions_df[instructions_df["Column Name"].isin(keep)].copy()
+        instructions_df.loc[instructions_df["Column Name"].isin((*GENERAL_GAS_FIELDS,"BDV","Water Content")), "Required?"] = "Wajib untuk HI skripsi"
+        instructions_df.loc[instructions_df["Column Name"]=="O2/N2 Ratio", "Required?"] = "Untuk skrining Status DGA pada aplikasi"
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         example_rows.to_excel(writer, index=False, sheet_name="Data Input")
         instructions_df.to_excel(writer, index=False, sheet_name="Instructions")
@@ -5728,7 +5865,7 @@ def render_hi_calculation_trace(result, record):
 def render_assessment_conclusion(record):
     """Keep the official method outputs and maintenance advice visible."""
     st.markdown("#### Kondisi menyeluruh dan tindak lanjut")
-    st.markdown("**Overall Condition**")
+    st.markdown("**Kondisi Trafo Menyeluruh (Overall Condition)**")
     coverage = str(record.get("HI Input Coverage") or "")
     if "parsial" in coverage.lower():
         st.warning("Kondisi kesehatan menyeluruh belum dapat disimpulkan dari HI parsial (" +
@@ -7430,9 +7567,11 @@ if not st.session_state.logged_in:
         if query_reset_token:
             auth_mode = "Forgot password"
         if auth_mode == "Sign in":
-            login_identifier = st.text_input("Username or Email", key="login_identifier")
-            login_password = st.text_input("Password", type="password", key="login_password")
-            if st.button("Sign In", use_container_width=True, key="login_button", type="primary"):
+            with st.form("signin_form",border=False):
+                login_identifier = st.text_input("Username or Email", key="login_identifier")
+                login_password = st.text_input("Password", type="password", key="login_password")
+                submitted = st.form_submit_button("Sign In", width="stretch", key="login_button", type="primary")
+            if submitted:
                 success, username_result, name_result = authenticate_user(login_identifier, login_password)
                 if success:
                     st.session_state.logged_in=True; st.session_state.username=username_result; st.session_state.name=name_result; st.session_state.history=load_history_for_user(username_result); st.session_state.login_fail_count=0; st.session_state.reset_sent_for_lockout=False; st.session_state.last_failed_identifier=""; st.session_state.page="Dashboard"; st.query_params.clear(); st.rerun()
@@ -7447,12 +7586,14 @@ if not st.session_state.logged_in:
                         if sent_success: st.warning(f"You have failed to log in {st.session_state.login_fail_count} times. A password reset link has been sent to the registered email.")
                         else: st.error(f"Failed to send automatic password reset email: {sent_message}")
         elif auth_mode == "Create account":
-            reg_name=st.text_input("Full Name", key="register_name")
-            reg_username=st.text_input("Username", key="register_username")
-            reg_email=st.text_input("Email", key="register_email")
-            reg_password=st.text_input("Password", type="password", key="register_password")
-            reg_password_confirm=st.text_input("Confirm Password", type="password", key="register_password_confirm")
-            if st.button("Create Account", use_container_width=True, key="register_button"):
+            with st.form("signup_form",border=False):
+                reg_name=st.text_input("Full Name", key="register_name")
+                reg_username=st.text_input("Username", key="register_username")
+                reg_email=st.text_input("Email", key="register_email")
+                reg_password=st.text_input("Password", type="password", key="register_password")
+                reg_password_confirm=st.text_input("Confirm Password", type="password", key="register_password_confirm")
+                submitted = st.form_submit_button("Create Account", width="stretch", key="register_button")
+            if submitted:
                 success,message=register_user(reg_username,reg_name,reg_email,reg_password,reg_password_confirm)
                 if success: st.success(message)
                 else: st.error(message)
@@ -7542,6 +7683,8 @@ def _interactive_3d_statuses(record):
         _rank = {"neutral": 0, "good": 1, "warning": 2, "critical": 3}
         if _rank[_ieee_status] > _rank[dga_status]:
             dga_status = _ieee_status
+    if record.get("Analysis Mode") == "Skripsi" and ieee_n in (1, None):
+        dga_status = "neutral"
 
     oil_status = overall
     dom = dominant.lower()
@@ -9169,6 +9312,7 @@ st.markdown("""
 
 def _live_duval_eligibility(gases):
     """Check which diagnosis is possible from the currently entered gas values."""
+    gases = {k: parse_numeric_value(v) for k, v in gases.items()}
     pentagon_gases = ("H2", "CH4", "C2H6", "C2H4", "C2H2")
     triangle_gases = ("CH4", "C2H4", "C2H2")
     dga_gases = (*pentagon_gases, "CO", "CO2")
@@ -9206,10 +9350,10 @@ def render_live_duval_preview(gases, key_prefix="manual"):
 
     states = [
         {
-            "name": "DGA Status",
+            "name": "Kelengkapan gas DGA",
             "available": info["dga_ready"],
             "value": "Siap · 7 gas" if info["dga_ready"] else "Belum lengkap",
-            "detail": "Skrining IEEE 2019" if info["dga_ready"] else "Memerlukan 7 gas lengkap",
+            "detail": "Periksa juga rasio O₂/N₂" if info["dga_ready"] else "Memerlukan 7 gas lengkap",
         },
         {
             "name": "Duval Pentagon 1",
@@ -9435,12 +9579,32 @@ if st.session_state.page == "Input/Upload Data":
                 '<div class="subline">Masukkan data satu trafo atau unggah berkas. Kelayakan DGA dan Duval diperiksa otomatis, lalu hasilnya dapat ditinjau dan diunduh.</div>'
                 '<div class="insight-steps"><span class="insight-step accent">01 · Input</span><span class="insight-step">02 · Pratinjau</span><span class="insight-step">03 · Analisis</span><span class="insight-step">04 · Laporan PDF</span></div></div>',
                 unsafe_allow_html=True)
-    # Health Index selalu dihitung dari hingga 9 parameter (tidak ada lagi pilihan 3 kelompok).
-    assessment_mode = "Capstone"
-    st.caption("HI dihitung dari hingga **9 parameter**: BDV, kadar air, DGA (7 gas), IFT, keasaman, "
-               "warna, furan, power factor, dan riwayat beban/rugi. Data dengan **kurang dari 2 parameter "
-               f"dianggap kosong**; isi minimal {MIN_HI_PARAMETERS} parameter. "
-               "DGA Status IEEE 2019 memerlukan rasio O2/N2.")
+    # Pilih konfigurasi HI yang konsisten dengan tujuan penggunaan.
+    assessment_mode = st.selectbox(
+        "Mode perhitungan Indeks Kesehatan",
+        ["Skripsi", "Capstone"],
+        index=0,
+        format_func=lambda mode: (
+            "Skripsi — 3 kelompok (BDV, kadar air, DGA)" if mode == "Skripsi"
+            else "Capstone — hingga 9 parameter"
+        ),
+        key="insight_assessment_mode",
+        help="Mode Skripsi menjadi pilihan utama untuk penelitian ini. Mode Capstone tetap tersedia sebagai konfigurasi terpisah.",
+    )
+    if assessment_mode == "Skripsi":
+        st.caption(
+            "HI skripsi dihitung dari **3 kelompok parameter: BDV, kadar air, dan DGA (7 gas)**. "
+            "Parameter minyak tambahan, furan, power factor, dan riwayat beban/rugi tidak masuk ke perhitungan HI. "
+            "Isi tujuh gas untuk HI. Rasio O₂/N₂ mendukung skrining; jika kosong digunakan acuan >0,2. "
+            "Skrining memakai kelompok usia tidak diketahui, satu sampel dan aturan ≥ P90 atau ≥ P95. "
+            "Pastikan unit memenuhi batasan populasi penelitian dan cocokkan data berulang dengan arsip pengujian."
+        )
+    else:
+        st.caption(
+            "HI Capstone dihitung dari hingga **9 parameter**: BDV, kadar air, DGA (7 gas), IFT, keasaman, "
+            "warna, furan, power factor, dan riwayat beban/rugi. Data parsial diberi keterangan cakupan. "
+            "DGA Status IEEE C57.104-2019 memerlukan rasio O₂/N₂."
+        )
     # Baca nilai input lama saat pengguna membuka aplikasi versi terbaru.
     previous_input = st.session_state.get("input_method")
     if previous_input == "Manual Assessment":
@@ -9557,7 +9721,7 @@ if st.session_state.page == "Input/Upload Data" and input_mode == "Input Manual"
             )
     st.markdown("#### 02 / Gas DGA dan Duval langsung")
     st.caption(
-        "Isi gas yang tersedia dan kosongkan yang tidak ada. Pilihan analisis DGA Status / DT 1 / DP 1 "
+        "Masukkan angka nol hanya jika terukur. Pemilihan Status DGA, DT1 dan DP1 "
         "akan menyesuaikan dengan kelengkapan gas."
     )
 
@@ -9586,7 +9750,7 @@ if st.session_state.page == "Input/Upload Data" and input_mode == "Input Manual"
         co = gas_input("CO (ppm)", "manual_co")
         co2 = gas_input("CO₂ (ppm)", "manual_co2")
     o2_n2_ratio = st.number_input(
-        "Rasio O₂/N₂ (wajib untuk DGA Status IEEE 2019)",
+        "Rasio O₂/N₂ (untuk skrining)",
         min_value=0.0, value=None, step=0.01,
         placeholder="Contoh: 0.35 (dari hasil uji DGA)",
         help="Rasio O2/N2 menentukan tabel norma IEEE C57.104-2019 yang dipakai untuk DGA Status.",
@@ -9604,8 +9768,7 @@ if st.session_state.page == "Input/Upload Data" and input_mode == "Input Manual"
         st.session_state.page="Duval Interactive"
         st.rerun()
 
-    st.caption("Batas skoring BDV pada Naderian (2009) memakai kondisi uji 2 mm; "
-               "pastikan hasil laboratorium dan referensi metode sebanding. "
+    st.caption("Periksa kesesuaian celah uji BDV, kelas tegangan dan satuan data dengan acuan skor. "
                "DGA Status saat ini tetap skrining konsentrasi satu waktu.")
     with st.expander("Parameter kesehatan tambahan (opsional)", expanded=False):
         st.caption("Furan, power factor, dan riwayat beban hanya dipakai apabila diaktifkan.")
@@ -9666,7 +9829,7 @@ if st.session_state.page == "Input/Upload Data" and input_mode == "Input Manual"
     if assessment_mode == "Skripsi" and not manual_availability.get("dga"):
         st.warning("Untuk HI 3 kelompok, isi BDV, kadar air, dan ketujuh gas DGA. "
                    "Tombol analisis aktif setelah semua konsentrasi valid. Kosong tidak dianggap 0.")
-    st.caption("INSIGHT akan menghitung HI, lalu menggunakan DGA Status bila 7 gas lengkap; "
+    st.caption("INSIGHT menghitung HI dan menampilkan skrining jika tujuh gas dan rasio O₂/N₂ tersedia. "
                "diagnosis Duval terpilih otomatis: **"+method_label+"**. "
                "Data kosong tidak diubah menjadi 0 ppm.")
     manual_param_names = [name for name, flag in (
@@ -9675,20 +9838,31 @@ if st.session_state.page == "Input/Upload Data" and input_mode == "Input Manual"
         ("Acidity", use_acidity), ("Color", use_color), ("Furan", use_furan),
         ("Power Factor", use_pf), ("Load/Loss", use_loss)) if flag]
     manual_param_count = len(manual_param_names)
-    if manual_param_count < MIN_HI_PARAMETERS:
-        st.warning(f"Parameter terisi: {manual_param_count}/{TOTAL_HI_PARAMETERS}"
-                   + (f" ({', '.join(manual_param_names)})" if manual_param_names else "")
-                   + f". Data dengan kurang dari 2 parameter dianggap kosong; lengkapi minimal "
-                     f"{MIN_HI_PARAMETERS} parameter untuk menjalankan analisis.")
+    if assessment_mode == "Skripsi":
+        thesis_ready = bool(manual_availability.get("dga")) and is_positive_number(bdv) and is_numeric_available(wc)
+        if not thesis_ready:
+            st.warning(
+                "Mode Skripsi membutuhkan BDV, kadar air, dan seluruh 7 gas DGA yang valid. "
+                "Data gas kosong tidak boleh dianggap 0 ppm."
+            )
+        else:
+            st.caption("Kelengkapan HI Skripsi: 3/3 kelompok (BDV, kadar air, DGA).")
     else:
-        st.caption(f"Parameter terisi: {manual_param_count}/{TOTAL_HI_PARAMETERS} ({', '.join(manual_param_names)}).")
+        if manual_param_count < MIN_HI_PARAMETERS:
+            st.warning(f"Parameter terisi: {manual_param_count}/{TOTAL_HI_PARAMETERS}"
+                       + (f" ({', '.join(manual_param_names)})" if manual_param_names else "")
+                       + f". Data dengan kurang dari 2 parameter dianggap kosong; lengkapi minimal "
+                         f"{MIN_HI_PARAMETERS} parameter untuk menjalankan analisis.")
+        else:
+            st.caption(f"Parameter terisi: {manual_param_count}/{TOTAL_HI_PARAMETERS} ({', '.join(manual_param_names)}).")
     col_run, col_clear = st.columns([3, 1])
     with col_run:
         calculate_clicked = st.button(
             "Run Analysis",
             use_container_width=True,
             disabled=(not is_positive_number(bdv) or not is_numeric_available(wc)
-                      or manual_param_count < MIN_HI_PARAMETERS),
+                      or (assessment_mode == "Skripsi" and not bool(manual_availability.get("dga")))
+                      or (assessment_mode == "Capstone" and manual_param_count < MIN_HI_PARAMETERS)),
             key=assessment_widget_key("manual_calculate_button"),
         )
     with col_clear:
@@ -9743,7 +9917,7 @@ if st.session_state.page == "Input/Upload Data" and input_mode == "Input Manual"
         # Simpan hasil agar tidak hilang ketika tombol unduh/widget lain memicu rerun.
         st.session_state["manual_last_result"] = {"result": result, "modules": list(selected_modules)}
     manual_saved = st.session_state.get("manual_last_result")
-    if manual_saved:
+    if manual_saved and manual_saved["result"]["record"].get("Analysis Mode") == assessment_mode:
         result = manual_saved["result"]
         record = result["record"]
         st.markdown(
@@ -9817,13 +9991,19 @@ if st.session_state.page == "Input/Upload Data" and input_mode == "Upload Excel 
                "kemudian jalankan analisis. Metode DGA dan Duval dipilih otomatis sesuai data valid.")
     guide_col, template_col = st.columns([2, 1])
     with guide_col:
-        st.info("**Data utama HI:** BDV (kV) dan Water Content (ppm). "
-                "**DGA Status dan DGAF:** 7 gas lengkap; DGA Status juga memerlukan **rasio O2/N2**. "
-                "**Minimal 2 dari 9 parameter** (BDV dan Water Content) per baris. "
-                "**Duval:** DP1 jika 5 gas tersedia, atau DT1 jika 3 gas tersedia. "
-                "Kolom tambahan boleh diabaikan; sel kosong tidak dianggap nol.")
+        if assessment_mode == "Skripsi":
+            st.info("**HI skripsi** memakai BDV (kV), kadar air (ppm) dan tujuh gas DGA (ppm). "
+                    "Isi rasio O₂/N₂ untuk skrining Status DGA di aplikasi. "
+                    "DP1 memerlukan poligon dengan luas positif. DT1 dipilih jika DP1 tidak layak dan jumlah tiga gas positif. "
+                    "Simpan nomor seri sebagai teks agar nol di depan tetap terbaca.")
+        else:
+            st.info("**Data utama HI:** BDV (kV) dan Water Content (ppm). "
+                    "**DGA Status dan DGAF:** 7 gas lengkap; DGA Status juga memerlukan **rasio O2/N2**. "
+                    "**Minimal 2 dari 9 parameter** (BDV dan Water Content) per baris. "
+                    "**Duval:** DP1 jika 5 gas tersedia, atau DT1 jika 3 gas tersedia. "
+                    "Kolom tambahan boleh diabaikan; sel kosong tidak dianggap nol.")
     with template_col:
-        st.download_button("Unduh contoh format Excel", make_template_excel(),
+        st.download_button("Unduh contoh format Excel", make_template_excel(assessment_mode),
             "insight_contoh_input.xlsx",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             key=assessment_widget_key("general_template_download"), use_container_width=True)
@@ -9863,7 +10043,11 @@ if st.session_state.page == "Input/Upload Data" and input_mode == "Upload Excel 
                    "Periksa pemetaan jika nama kolom berbeda dari contoh.")
         legacy_mode_headers = {"analysismode", "assessmentmode", "modeanalisis"}
         if any(normalize_col_name(c) in legacy_mode_headers for c in original_df.columns):
-            st.info("Kolom 'Mode Analisis' di file diabaikan. Semua baris dihitung dengan HI hingga 9 parameter.")
+            st.info(
+                f"Kolom 'Mode Analisis' pada file diabaikan. Semua baris akan dihitung menggunakan mode "
+                f"{'Skripsi (3 kelompok: BDV, kadar air, DGA)' if assessment_mode == 'Skripsi' else 'Capstone (hingga 9 parameter)'} "
+                "yang dipilih pada halaman ini."
+            )
         options = ["— Tidak tersedia —"] + [c for c in original_df.columns if c != "_insight_excel_row"]
         # Keep the correction panel visible when the gas columns are present
         # but no unique/valid gas mapping can be established.
@@ -9872,7 +10056,8 @@ if st.session_state.page == "Input/Upload Data" and input_mode == "Upload Excel 
         gas_columns_present = any(any(token in normalize_col_name(col)
                                       for token in gas_header_signals)
                                   for col in original_df.columns)
-        needs_mapping = (any(k not in guessed for k in GENERAL_REQUIRED_FIELDS)
+        needs_mapping = ((assessment_mode == "Skripsi" and any(g not in guessed for g in GENERAL_GAS_FIELDS))
+                         or any(k not in guessed for k in GENERAL_REQUIRED_FIELDS)
                          or "Transformer No" not in guessed
                          or (gas_columns_present and any(g not in guessed for g in GENERAL_GAS_FIELDS)))
         with st.expander("Sesuaikan nama kolom", expanded=needs_mapping):
@@ -9881,7 +10066,8 @@ if st.session_state.page == "Input/Upload Data" and input_mode == "Upload Excel 
             groups = [
                 ("Identitas dan kualitas minyak", ("Transformer No", "Date", "Capacity", "Voltage Class", "BDV", "Water Content")),
                 ("Konsentrasi gas (ppm)", GENERAL_GAS_FIELDS),
-                ("Parameter tambahan", GENERAL_OPTIONAL_HI_FIELDS + ("O2/N2 Ratio", "Source Label")),
+                (("Data pendukung", ("O2/N2 Ratio", "Source Label")) if assessment_mode == "Skripsi"
+                 else ("Parameter tambahan", GENERAL_OPTIONAL_HI_FIELDS + ("O2/N2 Ratio", "Source Label"))),
             ]
             mapping = {}
             for group_name, fields in groups:
@@ -9899,7 +10085,7 @@ if st.session_state.page == "Input/Upload Data" and input_mode == "Upload Excel 
         except ValueError as exc:
             st.error(str(exc))
             st.stop()
-        audit_table, unmatched_columns, mapped_hi = general_mapping_audit(original_df, standardized, mapping)
+        audit_table, unmatched_columns, mapped_hi = general_mapping_audit(original_df, standardized, mapping, assessment_mode)
         st.markdown("**Pemeriksaan kolom sumber — sebelum analisis**")
         st.dataframe(audit_table, hide_index=True, use_container_width=True)
         if mapping.get("Transformer No") is None:
@@ -9921,7 +10107,9 @@ if st.session_state.page == "Input/Upload Data" and input_mode == "Upload Excel 
             st.error("Ada kolom yang tampak berisi gas tetapi belum dipetakan: "
                      + ", ".join(possible_unmapped_gas[:10])
                      + ". Cocokkan di 'Sesuaikan nama kolom' sebelum menganalisis.")
-        preview_fields = ["_insight_excel_row", "Transformer No", "BDV", "Water Content"] + list(GENERAL_GAS_FIELDS) + list(GENERAL_OPTIONAL_HI_FIELDS)
+        preview_fields = ["_insight_excel_row", "Transformer No", "Date", "BDV", "Water Content", "O2/N2 Ratio"] + list(GENERAL_GAS_FIELDS)
+        if assessment_mode != "Skripsi":
+            preview_fields.extend(GENERAL_OPTIONAL_HI_FIELDS)
         preview_fields = [col for col in preview_fields if col in standardized.columns]
         with st.expander("Periksa 8 baris angka asli yang akan dihitung", expanded=True):
             st.dataframe(standardized[preview_fields].head(8), hide_index=True, use_container_width=True)
@@ -9939,6 +10127,11 @@ if st.session_state.page == "Input/Upload Data" and input_mode == "Upload Excel 
             ["≤ 69 kV", "69 kV - 230 kV", "≥ 230 kV"],
             help="Hanya digunakan jika kolom tegangan kosong atau tidak ada. Sesuaikan dengan data trafo sebelum menghitung.",
             key=assessment_widget_key(f"general_voltage_default_{digest}"))
+        context_key = (digest, str(sheet), assessment_mode, str(mapping), default_voltage)
+        if st.session_state.get("batch_input_context") != context_key:
+            for k in ("batch_result_df","batch_pdf_all_report","capstone_selected_review_positions","capstone_focus_record"):
+                st.session_state.pop(k, None)
+            st.session_state.batch_input_context = context_key
         checks = pd.DataFrame([general_row_assessment(row, assessment_mode) for _,row in standardized.iterrows()])
         ready = int(checks["Pilih"].sum())
         st.caption(f"{ready} dari {len(checks)} baris siap dianalisis pada cakupan "
@@ -9980,7 +10173,7 @@ if st.session_state.page == "Input/Upload Data" and input_mode == "Upload Excel 
         else:
             st.markdown("#### 03 / Analisis dan laporan")
             st.caption("INSIGHT menghitung HI dari data minyak yang valid; menambahkan DGA Status "
-                       "jika tujuh gas lengkap; serta memilih DP1 atau DT1 dari gas yang tersedia. "
+                       "jika tujuh gas dan rasio O₂/N₂ tersedia, serta memilih DP1 atau DT1 sesuai kelayakan. "
                        "Hasil yang tidak lengkap diberi keterangan parsial.")
         partial_selected = ([i for i in selected_positions if str(checks.iloc[i]["HI"]).startswith("2/9")]
                             if assessment_mode == "Capstone" else [])
@@ -10027,7 +10220,7 @@ if st.session_state.page == "Input/Upload Data" and input_mode == "Upload Excel 
                     st.warning(f"{len(errors)} baris tidak diproses. Detailnya di bawah.")
                 with st.expander("Unduh data hasil lengkap (CSV)"):
                     st.download_button("Unduh CSV hasil perhitungan",
-                        result_df.drop(columns=["Analysis Mode"],errors="ignore").to_csv(index=False).encode("utf-8-sig"),
+                        result_df.to_csv(index=False).encode("utf-8-sig"),
                         "insight_hasil_pengujian.csv", "text/csv",
                         key=assessment_widget_key("general_csv_download"))
             else:
@@ -10036,6 +10229,11 @@ if st.session_state.page == "Input/Upload Data" and input_mode == "Upload Excel 
                 st.dataframe(pd.DataFrame(errors), hide_index=True, use_container_width=True)
         if "batch_result_df" in st.session_state and not st.session_state.batch_result_df.empty:
             st.markdown("### Hasil dan laporan PDF")
+            batch = st.session_state.batch_result_df
+            if "Analysis Mode" in batch and batch["Analysis Mode"].eq("Skripsi").all():
+                st.caption("Rekap skripsi mengikuti baris impor. Cocokkan dengan kode sumber laboratorium. Saat membuka CSV, atur nomor seri sebagai teks.")
+                st.download_button("Unduh rekap Bab IV dengan baris sumber", rekap_skripsi(batch),
+                    "INSIGHT_rekap_Bab_IV.csv", "text/csv", key=assessment_widget_key("rekap_thesis"))
             render_capstone_batch_review(st.session_state.batch_result_df)
 
 if st.session_state.page == "Analysis Results":
@@ -10665,10 +10863,9 @@ if st.session_state.page == "Analysis History":
         st.info("Belum ada riwayat. Jalankan analisis manual atau unggah data pengujian.")
 if st.session_state.page == "Methods and References":
     st.markdown("## Metode & Referensi")
-    st.info("INSIGHT menggunakan hingga sembilan parameter HI. "
-            "DGA Status IEEE C57.104-2019 ditampilkan sebagai skrining sampel tunggal; "
-            "Overall Condition adalah sintesis, bukan indeks gabungan baru.")
-    with st.expander("Rumus HI (hingga 9 parameter)", expanded=True):
+    st.info("Mode Skripsi memakai BDV, kadar air dan DGA. Mode Capstone tersedia terpisah. "
+            "Status DGA merupakan skrining satu sampel. Kondisi keseluruhan merangkum indikator yang tersedia.")
+    with st.expander("Rumus HI Capstone (hingga 9 parameter)", expanded=False):
         st.markdown(
             """
 ### HI (hingga 9 parameter)
@@ -10689,7 +10886,7 @@ Konfigurasi ini adalah **adaptasi ruang lingkup metode HI Naderian (2009)**, buk
 **Catatan pengukuran:** tabel skor BDV Naderian (2009) mengacu pada konfigurasi celah uji 2 mm; pastikan data laboratorium sebanding sebelum menerapkan ambangnya.
 """
         )
-    with st.expander("Rumus HI tiga kelompok", expanded=False):
+    with st.expander("Rumus HI Skripsi (tiga kelompok)", expanded=True):
         st.markdown("""
 **Cakupan BDV, kadar air, dan DGA (7 gas)**
 
